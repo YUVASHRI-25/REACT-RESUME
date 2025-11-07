@@ -256,6 +256,64 @@ Resume text:
         except Exception as e:
             return {"error": f"Failed to parse AI JSON: {str(e)}", "raw": ai_output}
 
+        # ---- Fallback extraction (regex) for missing core fields ----
+        def ensure(key, value):
+            if not data.get(key) and value:
+                data[key] = value
+
+        # email
+        try:
+            m = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
+            ensure("email", m.group(0) if m else None)
+        except Exception:
+            pass
+
+        # phone (basic 10-13 digits, allow separators)
+        try:
+            m = re.search(r"(\+?\d{1,3}[- .]?)?(\d{3}[- .]?\d{3}[- .]?\d{4}|\d{5}[- .]?\d{5}|\d{10})", text)
+            if m:
+                phone = re.sub(r"[^\d+]", "", m.group(0))
+                ensure("phone", phone)
+        except Exception:
+            pass
+
+        # linkedin/github/leetcode/codechef
+        try:
+            m = re.search(r"https?://(www\.)?linkedin\.com/[^\s]+", text, re.I)
+            ensure("linkedin", m.group(0) if m else None)
+        except Exception:
+            pass
+        try:
+            m = re.search(r"https?://(www\.)?github\.com/[^\s]+", text, re.I)
+            ensure("github", m.group(0) if m else None)
+        except Exception:
+            pass
+        try:
+            m = re.search(r"https?://(www\.)?leetcode\.com/[^\s]+", text, re.I)
+            ensure("leetcode", m.group(0) if m else None)
+        except Exception:
+            pass
+        try:
+            m = re.search(r"https?://(www\.)?codechef\.com/[^\s]+", text, re.I)
+            ensure("codechef", m.group(0) if m else None)
+        except Exception:
+            pass
+
+        # name heuristic: first non-empty line without @/http and with alphabetic chars
+        try:
+            if not data.get("name"):
+                for line in text.splitlines():
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if "@" in s or s.lower().startswith(("http://", "https://")):
+                        continue
+                    if len(re.findall(r"[A-Za-z]", s)) >= 3 and len(s.split()) <= 5:
+                        data["name"] = s
+                        break
+        except Exception:
+            pass
+
         # ---- Normalize languages (robust) ----
         raw_langs = data.get("languages", [])
         if isinstance(raw_langs, str):
@@ -297,9 +355,37 @@ Resume text:
         except Exception as e:
             print("⚠️ MongoDB insert failed:", e)
 
+        # ---- Normalize to frontend schema ----
+        edu = data.get("education", {}) or {}
+        bachelor = edu.get("bachelor", {}) or {}
+        normalized = {
+            "name": data.get("name") or "",
+            "email": data.get("email") or "",
+            "phone": data.get("phone") or "",
+            "linkedin": data.get("linkedin") or "",
+            "github": data.get("github") or "",
+            "leetcode": data.get("leetcode") or "",
+            "codechef": data.get("codechef") or "",
+            "hackerrank": data.get("hackerrank") or "",
+            "languages": data.get("languages") or [],
+            "skills": data.get("skills") or {"technical": [], "soft": []},
+            "certificates": data.get("certificates") or [],
+            "role_match": data.get("role_match") or "",
+            "summary": data.get("summary") or "",
+            # Map to UI expected education fields
+            "education": {
+                "degree": bachelor.get("degree") or "",
+                "university": bachelor.get("institute") or "",
+                "year": bachelor.get("expected_graduation") or bachelor.get("year") or "",
+                "gpa": bachelor.get("cgpa") or "",
+                # keep original pieces if UI later needs them
+                **({} if not edu else {k: v for k, v in edu.items() if k in ["10th", "12th", "bachelor"]}),
+            },
+        }
+
         # ---- Return Result ----
         return {
-            "data": data,
+            "data": normalized,
             "ats_score": ats["ats_score"],
             "ats_breakdown": ats["ats_breakdown"],
             "word_count": ats["word_count"],

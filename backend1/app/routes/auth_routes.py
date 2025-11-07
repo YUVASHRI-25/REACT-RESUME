@@ -2,6 +2,7 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from pymongo import MongoClient
+from pymongo.errors import PyMongoError
 import bcrypt
 import os
 import certifi
@@ -16,13 +17,17 @@ router = APIRouter(tags=["Authentication"])
 # MongoDB Connection (SSL Fixed)
 # -------------------------------
 try:
-    client = MongoClient(
-        os.getenv("MONGO_URI"),
-        tls=True,
-        tlsCAFile=certifi.where(),
-        tlsAllowInvalidCertificates=True  # ✅ Bypass TLS issue for Kali Linux
-    )
-    db = client[os.getenv("MONGO_DB_NAME")]
+    uri = os.getenv("MONGO_URI")
+    db_name = os.getenv("MONGO_DB_NAME")
+    tls_params = {}
+    if uri and (uri.startswith("mongodb+srv://") or "ssl=true" in uri.lower()):
+        tls_params = {
+            "tls": True,
+            "tlsCAFile": certifi.where(),
+            "tlsAllowInvalidCertificates": True,
+        }
+    client = MongoClient(uri, serverSelectionTimeoutMS=5000, **tls_params)
+    db = client[db_name]
     users = db["users"]
     print("✅ MongoDB connection established successfully!")
 except Exception as e:
@@ -36,6 +41,16 @@ except Exception as e:
 class LoginModel(BaseModel):
     email: str
     password: str
+
+class RegisterModel(BaseModel):
+    email: str
+    password: str
+    role: str | None = "user"
+
+class SetPasswordModel(BaseModel):
+    email: str
+    password: str
+    role: str | None = None
 
 
 # -------------------------------
@@ -83,7 +98,10 @@ def login_user(user: LoginModel):
     Returns sanitized user document (no password) and role on success.
     Handles both plain-text stored passwords and bcrypt-hashed passwords.
     """
-    found = users.find_one({"email": {"$regex": f"^{user.email}$", "$options": "i"}})
+    try:
+        found = users.find_one({"email": {"$regex": f"^{user.email}$", "$options": "i"}})
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable")
     if not found:
         raise HTTPException(status_code=404, detail="User not found ❌")
 
@@ -120,3 +138,82 @@ def login_user(user: LoginModel):
 
     # If neither check matched
     raise HTTPException(status_code=401, detail="Invalid password ❌")
+
+
+# -------------------------------
+# Register Route
+# -------------------------------
+@router.post("/register")
+def register_user(new_user: RegisterModel):
+    """
+    Register a new user with bcrypt password hashing.
+    Email check is case-insensitive; returns sanitized user and role.
+    """
+    try:
+        existing = users.find_one({"email": {"$regex": f"^{new_user.email}$", "$options": "i"}})
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    if existing:
+        raise HTTPException(status_code=409, detail="User already exists ❌")
+
+    # hash password
+    hashed = bcrypt.hashpw(new_user.password.encode("utf-8"), bcrypt.gensalt())
+    doc = {
+        "email": new_user.email,
+        "password": hashed,
+        "role": (new_user.role or "user").lower(),
+    }
+
+    try:
+        result = users.insert_one(doc)
+        created = users.find_one({"_id": result.inserted_id})
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+
+    user_safe = _sanitize_user_doc(created)
+    return {"status": "success", "message": "User registered ✅", "role": user_safe.get("role", "user"), "user": user_safe}
+
+
+# -------------------------------
+# Set/Update Password (Upsert)
+# -------------------------------
+@router.post("/set_password")
+def set_password(payload: SetPasswordModel):
+    """
+    Set or update a user's password. If the user doesn't exist, create it.
+    Accepts optional role to set/update. Uses bcrypt hashing.
+    Case-insensitive email matching.
+    """
+    email_ci = {"$regex": f"^{payload.email}$", "$options": "i"}
+
+    try:
+        existing = users.find_one({"email": email_ci})
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+
+    hashed = bcrypt.hashpw(payload.password.encode("utf-8"), bcrypt.gensalt())
+
+    if existing:
+        update_doc = {"$set": {"password": hashed}}
+        if payload.role:
+            update_doc["$set"]["role"] = payload.role.lower()
+        try:
+            users.update_one({"_id": existing["_id"]}, update_doc)
+            updated = users.find_one({"_id": existing["_id"]})
+        except PyMongoError:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        safe = _sanitize_user_doc(updated)
+        return {"status": "success", "message": "Password updated ✅", "role": safe.get("role", "user"), "user": safe}
+    else:
+        doc = {
+            "email": payload.email,
+            "password": hashed,
+            "role": (payload.role or "user").lower(),
+        }
+        try:
+            result = users.insert_one(doc)
+            created = users.find_one({"_id": result.inserted_id})
+        except PyMongoError:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        safe = _sanitize_user_doc(created)
+        return {"status": "success", "message": "User created ✅", "role": safe.get("role", "user"), "user": safe}

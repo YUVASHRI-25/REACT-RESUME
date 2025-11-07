@@ -10,16 +10,26 @@ export default function Login() {
 const handleLogin = async (e) => {
   e.preventDefault();
   try {
-    const res = await fetch("http://127.0.0.1:8000/auth/login", {
+    const base = process.env.REACT_APP_API_BASE_URL || "http://127.0.0.1:8000";
+    const res = await fetch(`${base}/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     });
 
-    const data = await res.json();
+    let data = { message: "" };
+    try {
+      data = await res.json();
+    } catch (_) {
+      // non-JSON error from backend (e.g., 500 text)
+      data = { detail: await res.text().catch(() => "") };
+    }
 
     if (!res.ok) {
-      alert(data.detail || "Login failed ❌");
+      if (res.status === 503) alert("Service temporarily unavailable (DB) ❌");
+      else if (res.status === 404) alert(data.detail || "User not found ❌");
+      else if (res.status === 401) alert(data.detail || "Invalid credentials ❌");
+      else alert(data.detail || data.message || `Error ${res.status}`);
       return;
     }
 
